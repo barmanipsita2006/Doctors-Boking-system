@@ -1,0 +1,707 @@
+// MediAI — PostgreSQL schema
+// Design notes:
+// - UUID PKs, FKs, indexes, soft deletion where appropriate.
+// - Timestamps are UTC (timestamptz). Appointment wall-clock date/time are
+//   Asia/Kolkata (IST) values stored as DATE + TEXT "HH:MM" — never compared
+//   as strings across timezones.
+// - Double-booking prevention: `slotKey` is a partial-unique surrogate
+//   (doctorId|date|startTime) that is only set while an appointment holds
+//   the slot (PENDING/CONFIRMED/RESCHEDULED). The DB unique constraint is the
+//   final arbiter; the application layer also runs inside a transaction.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ───────────────────────────── enums ─────────────────────────────
+
+enum UserRole {
+  PATIENT
+  DOCTOR
+  ADMIN
+}
+
+enum UserStatus {
+  ACTIVE
+  SUSPENDED
+  DELETED
+}
+
+enum Gender {
+  MALE
+  FEMALE
+  OTHER
+  PREFER_NOT_TO_SAY
+}
+
+enum DoctorStatus {
+  PENDING_VERIFICATION
+  VERIFIED
+  REJECTED
+  SUSPENDED
+}
+
+enum ConsultationMode {
+  IN_PERSON
+  VIDEO
+  AUDIO
+  CHAT
+}
+
+enum AppointmentStatus {
+  PENDING
+  CONFIRMED
+  COMPLETED
+  CANCELLED
+  REJECTED
+  NO_SHOW
+  RESCHEDULED
+}
+
+enum PaymentStatus {
+  CREATED
+  PAID
+  FAILED
+  REFUNDED
+  REFUND_PROCESSING
+  REFUND_FAILED
+}
+
+enum RefundStatus {
+  REQUESTED
+  PROCESSING
+  REFUNDED
+  FAILED
+}
+
+enum NotificationType {
+  APPOINTMENT_BOOKED
+  APPOINTMENT_CONFIRMED
+  APPOINTMENT_CANCELLED
+  APPOINTMENT_RESCHEDULED
+  PAYMENT_SUCCESS
+  APPOINTMENT_REMINDER
+  DOCTOR_MESSAGE
+  PRESCRIPTION_UPLOADED
+  REVIEW_REQUEST
+  SYSTEM
+}
+
+enum NotificationChannel {
+  IN_APP
+  EMAIL
+  SMS
+}
+
+enum MedicalDocCategory {
+  LAB_REPORT
+  PRESCRIPTION_IMAGE
+  DISCHARGE_SUMMARY
+  IMAGING
+  OTHER
+}
+
+enum AIRequestFeature {
+  ASSISTANT
+  DOCTOR_RECOMMENDATION
+  APPOINTMENT_SEARCH
+  APPOINTMENT_SUMMARY
+  DOCUMENT_SUMMARY
+  APPOINTMENT_PREP
+  DOCTOR_COPILOT
+  ADMIN_ANALYTICS
+  REVIEW_ANALYSIS
+}
+
+// ───────────────────────────── auth ─────────────────────────────
+
+model User {
+  id            String     @id @default(uuid()) @db.Uuid
+  role          UserRole
+  email         String     @unique
+  phone         String?    @unique
+  passwordHash  String
+  fullName      String
+  status        UserStatus @default(ACTIVE)
+  emailVerified Boolean    @default(false)
+  avatarUrl     String?
+  lastLoginAt   DateTime?
+  createdAt     DateTime   @default(now())
+  updatedAt     DateTime   @updatedAt
+  deletedAt     DateTime?
+
+  patient          Patient?
+  doctor           Doctor?
+  admin            Admin?
+  refreshTokens    RefreshToken[]
+  otpCodes         OtpCode[]
+  notifications    Notification[]
+  auditLogs        AuditLog[]         @relation("AuditActor")
+  sentMessages     Message[]          @relation("MessageSender")
+  aiConversations  AIConversation[]
+  aiRequestLogs    AIRequestLog[]
+  medicalDocuments MedicalDocument[]
+
+  @@index([role, status])
+}
+
+model RefreshToken {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @db.Uuid
+  tokenHash String    @unique
+  userAgent String?
+  ip        String?
+  expiresAt DateTime
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model OtpCode {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String   @db.Uuid
+  purpose   String // VERIFY_EMAIL | RESET_PASSWORD | LOGIN
+  codeHash  String
+  expiresAt DateTime
+  usedAt    DateTime?
+  attempts  Int      @default(0)
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, purpose])
+}
+
+// ───────────────────────────── people ─────────────────────────────
+
+model Patient {
+  id          String    @id @default(uuid()) @db.Uuid
+  userId      String    @unique @db.Uuid
+  dateOfBirth DateTime? @db.Date
+  gender      Gender    @default(PREFER_NOT_TO_SAY)
+  address     String?
+  city        String?
+  state       String?
+  postalCode  String?
+  bloodGroup  String?
+  allergies   String?
+  notes       String?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  user               User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  appointments       Appointment[]      @relation("AppointmentPatient")
+  emergencyContacts  EmergencyContact[]
+  medicalRecords     MedicalRecord[]
+  medicalDocuments   MedicalDocument[]
+  prescriptions      Prescription[]
+  reviews            Review[]
+  conversations      Conversation[]
+
+  @@index([city])
+}
+
+model Doctor {
+  id                  String      @id @default(uuid()) @db.Uuid
+  userId              String      @unique @db.Uuid
+  specializationId    String      @db.Uuid
+  medicalRegNo        String
+  issuingAuthority    String?
+  qualification       String
+  experienceYears     Int         @default(0)
+  gender              Gender      @default(PREFER_NOT_TO_SAY)
+  bio                 String?
+  languages           String[]    @default([])
+  consultationFee     Int         @default(0) // INR paise-free integer rupees
+  onlineFee           Int         @default(0)
+  status              DoctorStatus @default(PENDING_VERIFICATION)
+  verifiedAt          DateTime?
+  rating              Float       @default(0)
+  reviewCount         Int         @default(0)
+  avgResponseMins     Int         @default(30)
+  allowsAudio         Boolean     @default(true)
+  allowsVideo         Boolean     @default(true)
+  allowsChat          Boolean     @default(true)
+  createdAt           DateTime    @default(now())
+  updatedAt           DateTime    @updatedAt
+  deletedAt           DateTime?
+
+  user                User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  specialization      Specialization      @relation(fields: [specializationId], references: [id])
+  qualifications      Qualification[]
+  clinicAssignments   DoctorClinic[]
+  availability        DoctorAvailability[]
+  blockedSlots        BlockedSlot[]
+  appointments        Appointment[]
+  prescriptions       Prescription[]
+  reviews             Review[]
+  conversations       Conversation[]
+
+  @@index([status, specializationId])
+  @@index([status, rating])
+  @@index([consultationFee])
+  @@index([experienceYears])
+}
+
+model Admin {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String   @unique @db.Uuid
+  title     String?
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+// ───────────────────────────── catalog ─────────────────────────────
+
+model Specialization {
+  id          String   @id @default(uuid()) @db.Uuid
+  name        String   @unique
+  slug        String   @unique
+  description String?
+  icon        String?
+  sortOrder   Int      @default(0)
+  active      Boolean  @default(true)
+  createdAt   DateTime @default(now())
+
+  doctors    Doctor[]
+  hospitals  Hospital[]
+
+  @@index([active, sortOrder])
+}
+
+model Qualification {
+  id       String @id @default(uuid()) @db.Uuid
+  doctorId String @db.Uuid
+  degree   String
+  institute String?
+  year     Int?
+
+  doctor Doctor @relation(fields: [doctorId], references: [id], onDelete: Cascade)
+
+  @@index([doctorId])
+}
+
+model Hospital {
+  id              String   @id @default(uuid()) @db.Uuid
+  name            String
+  address         String
+  city            String
+  state           String
+  postalCode      String?
+  phone           String?
+  email           String?
+  website         String?
+  latitude        Float?
+  longitude       Float?
+  specializationId String? @db.Uuid
+  createdAt       DateTime @default(now())
+
+  specialization Specialization? @relation(fields: [specializationId], references: [id])
+  clinics        Clinic[]
+
+  @@index([city])
+}
+
+model Clinic {
+  id           String   @id @default(uuid()) @db.Uuid
+  hospitalId   String?  @db.Uuid
+  name         String
+  address      String
+  city         String
+  state        String
+  postalCode   String?
+  phone        String?
+  latitude     Float?
+  longitude    Float?
+  openingHours Json?
+  createdAt    DateTime @default(now())
+
+  hospital   Hospital?        @relation(fields: [hospitalId], references: [id])
+  doctors    DoctorClinic[]
+  availability DoctorAvailability[]
+  appointments Appointment[]
+
+  @@index([city])
+}
+
+model DoctorClinic {
+  id       String  @id @default(uuid()) @db.Uuid
+  doctorId String  @db.Uuid
+  clinicId String  @db.Uuid
+  isPrimary Boolean @default(false)
+
+  doctor Doctor @relation(fields: [doctorId], references: [id], onDelete: Cascade)
+  clinic Clinic @relation(fields: [clinicId], references: [id], onDelete: Cascade)
+
+  @@unique([doctorId, clinicId])
+}
+
+// ───────────────────────────── availability ─────────────────────────────
+
+/// Recurring weekly availability. `locationType` + optional clinicId support
+/// multi-clinic schedules (Clinic A Mon/Wed, Online Sat, ...).
+model DoctorAvailability {
+  id            String         @id @default(uuid()) @db.Uuid
+  doctorId      String         @db.Uuid
+  weekday       Int // 0 = Sunday ... 6 = Saturday
+  startTime     String // "09:00"
+  endTime       String // "13:00"
+  slotDurationMins Int         @default(30)
+  clinicId      String?        @db.Uuid
+  locationType  ConsultationMode @default(IN_PERSON)
+  active        Boolean        @default(true)
+  createdAt     DateTime       @default(now())
+
+  doctor Doctor                @relation(fields: [doctorId], references: [id], onDelete: Cascade)
+  clinic Clinic?               @relation(fields: [clinicId], references: [id], onDelete: SetNull)
+
+  @@index([doctorId, weekday])
+}
+
+/// Holidays / personal leave / specific blocked ranges.
+model BlockedSlot {
+  id        String   @id @default(uuid()) @db.Uuid
+  doctorId  String   @db.Uuid
+  date      DateTime @db.Date
+  startTime String? // "10:00" — null = whole day
+  endTime   String?
+  reason    String?
+  createdAt DateTime @default(now())
+
+  doctor Doctor @relation(fields: [doctorId], references: [id], onDelete: Cascade)
+
+  @@index([doctorId, date])
+}
+
+// ───────────────────────────── appointments ─────────────────────────────
+
+model Appointment {
+  id           String            @id @default(uuid()) @db.Uuid
+  patientId    String            @db.Uuid
+  doctorId     String            @db.Uuid
+  clinicId     String?           @db.Uuid
+  date         DateTime          @db.Date // IST wall-clock date
+  startTime    String // "16:30" IST wall-clock
+  endTime      String
+  mode         ConsultationMode  @default(IN_PERSON)
+  status       AppointmentStatus @default(PENDING)
+  reason       String?
+  doctorNotes  String?
+  meetingRoom  String?
+  // Partial-unique slot guard — non-null only while the appointment holds the slot.
+  slotKey      String?           @unique
+  // Rescheduling — the original slot stays held until the doctor decides.
+  rescheduleRequestedAt   DateTime?
+  rescheduleRequestDate   DateTime? @db.Date
+  rescheduleRequestTime   String?
+  rescheduleReason        String?
+  originalDate            DateTime? @db.Date
+  originalStartTime       String?
+  // AI appointment draft provenance (created via assistant, confirmed by user)
+  createdViaAi  Boolean         @default(false)
+  cancelledBy  String?          @db.Uuid
+  cancelReason String?
+  createdAt    DateTime         @default(now())
+  updatedAt    DateTime         @updatedAt
+
+  patient      Patient                 @relation("AppointmentPatient", fields: [patientId], references: [id])
+  doctor       Doctor                   @relation(fields: [doctorId], references: [id])
+  clinic       Clinic?                  @relation(fields: [clinicId], references: [id])
+  statusHistory AppointmentStatusHistory[]
+  payment      Payment?
+  prescription Prescription?
+  review       Review?
+
+  @@index([doctorId, date, startTime])
+  @@index([patientId, date])
+  @@index([status, date])
+  @@index([doctorId, status])
+}
+
+model AppointmentStatusHistory {
+  id            String           @id @default(uuid()) @db.Uuid
+  appointmentId String           @db.Uuid
+  fromStatus    AppointmentStatus?
+  toStatus      AppointmentStatus
+  actorUserId   String?          @db.Uuid
+  note          String?
+  createdAt     DateTime         @default(now())
+
+  appointment Appointment @relation(fields: [appointmentId], references: [id], onDelete: Cascade)
+
+  @@index([appointmentId, createdAt])
+}
+
+// ───────────────────────────── money ─────────────────────────────
+
+model Payment {
+  id            String        @id @default(uuid()) @db.Uuid
+  appointmentId String        @unique @db.Uuid
+  userId        String        @db.Uuid
+  provider      String // razorpay | mock
+  orderId       String?
+  paymentId     String?
+  amount        Int // in INR
+  currency      String        @default("INR")
+  status        PaymentStatus @default(CREATED)
+  signature     String?
+  receiptUrl    String?
+  paidAt        DateTime?
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+
+  appointment Appointment @relation(fields: [appointmentId], references: [id], onDelete: Cascade)
+  refund      Refund?
+
+  @@index([status, createdAt])
+  @@index([userId])
+}
+
+model Refund {
+  id         String       @id @default(uuid()) @db.Uuid
+  paymentId  String       @unique @db.Uuid
+  amount     Int
+  status     RefundStatus @default(REQUESTED)
+  reason     String?
+  providerRef String?
+  requestedAt DateTime    @default(now())
+  processedAt DateTime?
+
+  payment Payment @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+}
+
+// ───────────────────────────── clinical ─────────────────────────────
+
+model Prescription {
+  id            String   @id @default(uuid()) @db.Uuid
+  appointmentId String   @unique @db.Uuid
+  doctorId      String   @db.Uuid
+  patientId     String   @db.Uuid
+  diagnosis     String?
+  notes         String?
+  followUp      String?
+  followUpDate  DateTime? @db.Date
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  appointment Appointment              @relation(fields: [appointmentId], references: [id], onDelete: Cascade)
+  doctor      Doctor                    @relation(fields: [doctorId], references: [id])
+  patient     Patient                   @relation(fields: [patientId], references: [id])
+  medicines   PrescriptionMedicine[]
+
+  @@index([patientId])
+  @@index([doctorId])
+}
+
+model PrescriptionMedicine {
+  id           String @id @default(uuid()) @db.Uuid
+  prescriptionId String @db.Uuid
+  medicine     String
+  dosage       String
+  frequency    String
+  duration     String
+  instructions String?
+
+  prescription Prescription @relation(fields: [prescriptionId], references: [id], onDelete: Cascade)
+
+  @@index([prescriptionId])
+}
+
+model MedicalRecord {
+  id            String   @id @default(uuid()) @db.Uuid
+  patientId     String   @db.Uuid
+  appointmentId String?  @db.Uuid
+  title         String
+  category      String // HISTORY | LAB_REPORT | DOCTOR_NOTE | SUMMARY
+  content       String?
+  recordedAt    DateTime @default(now())
+  createdAt     DateTime @default(now())
+
+  patient Patient @relation(fields: [patientId], references: [id], onDelete: Cascade)
+
+  @@index([patientId, category])
+}
+
+model MedicalDocument {
+  id           String            @id @default(uuid()) @db.Uuid
+  patientId    String            @db.Uuid
+  uploadedById String            @db.Uuid
+  category     MedicalDocCategory @default(OTHER)
+  originalName String
+  storedName   String // randomized, never publicly served
+  mimeType     String
+  size         Int
+  aiSummary    String?
+  createdAt    DateTime          @default(now())
+  deletedAt    DateTime?
+
+  patient  Patient  @relation(fields: [patientId], references: [id], onDelete: Cascade)
+  uploader User     @relation(fields: [uploadedById], references: [id])
+
+  @@index([patientId, createdAt])
+}
+
+model Review {
+  id            String   @id @default(uuid()) @db.Uuid
+  appointmentId String   @unique @db.Uuid
+  doctorId      String   @db.Uuid
+  patientId     String   @db.Uuid
+  rating        Int // 1..5
+  comment       String?
+  status        String   @default("APPROVED") // PENDING | APPROVED | REJECTED
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  appointment Appointment @relation(fields: [appointmentId], references: [id], onDelete: Cascade)
+  doctor      Doctor      @relation(fields: [doctorId], references: [id], onDelete: Cascade)
+  patient     Patient     @relation(fields: [patientId], references: [id], onDelete: Cascade)
+
+  @@index([doctorId, status])
+}
+
+// ───────────────────────────── messaging ─────────────────────────────
+
+model Conversation {
+  id            String   @id @default(uuid()) @db.Uuid
+  patientId     String   @db.Uuid
+  doctorId      String   @db.Uuid
+  appointmentId String?  @unique @db.Uuid
+  lastMessageAt DateTime?
+  createdAt     DateTime @default(now())
+
+  patient  Patient   @relation(fields: [patientId], references: [id], onDelete: Cascade)
+  doctor   Doctor    @relation(fields: [doctorId], references: [id], onDelete: Cascade)
+  messages Message[]
+
+  @@index([patientId, lastMessageAt])
+  @@index([doctorId, lastMessageAt])
+}
+
+model Message {
+  id             String   @id @default(uuid()) @db.Uuid
+  conversationId String   @db.Uuid
+  senderId       String   @db.Uuid
+  body           String
+  attachmentUrl  String?
+  readAt         DateTime?
+  createdAt      DateTime @default(now())
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  sender       User         @relation("MessageSender", fields: [senderId], references: [id])
+
+  @@index([conversationId, createdAt])
+}
+
+model EmergencyContact {
+  id        String @id @default(uuid()) @db.Uuid
+  patientId String @db.Uuid
+  name      String
+  phone     String
+  relation  String?
+
+  patient Patient @relation(fields: [patientId], references: [id], onDelete: Cascade)
+
+  @@index([patientId])
+}
+
+// ───────────────────────────── AI ─────────────────────────────
+
+model AIConversation {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String   @db.Uuid
+  title     String   @default("New conversation")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user     User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  messages AIMessage[]
+
+  @@index([userId, updatedAt])
+}
+
+model AIMessage {
+  id             String   @id @default(uuid()) @db.Uuid
+  conversationId String   @db.Uuid
+  role           String // user | assistant | tool
+  content        String
+  toolCalls      Json?
+  createdAt      DateTime @default(now())
+
+  conversation AIConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId, createdAt])
+}
+
+/// AI observability — never stores raw medical conversations.
+model AIRequestLog {
+  id          String          @id @default(uuid()) @db.Uuid
+  requestId   String          @unique
+  userId      String?         @db.Uuid
+  feature     AIRequestFeature
+  model       String
+  provider    String
+  latencyMs   Int
+  promptTokens  Int?
+  completionTokens Int?
+  toolCalls   Int             @default(0)
+  success     Boolean         @default(true)
+  errorCode   String?
+  createdAt   DateTime        @default(now())
+
+  user User? @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([feature, createdAt])
+  @@index([createdAt])
+}
+
+// ───────────────────────────── platform ─────────────────────────────
+
+model Notification {
+  id        String              @id @default(uuid()) @db.Uuid
+  userId    String              @db.Uuid
+  type      NotificationType
+  channel   NotificationChannel @default(IN_APP)
+  title     String
+  body      String
+  data      Json?
+  readAt    DateTime?
+  createdAt DateTime            @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, readAt, createdAt])
+}
+
+model AuditLog {
+  id         String   @id @default(uuid()) @db.Uuid
+  actorId    String?  @db.Uuid
+  action     String // DOCTOR_VERIFIED | USER_SUSPENDED | REFUND_ISSUED | ...
+  resource   String
+  resourceId String?
+  ip         String?
+  metadata   Json?
+  createdAt  DateTime @default(now())
+
+  actor User? @relation("AuditActor", fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([action, createdAt])
+  @@index([resource, resourceId])
+}
+
+model SystemSetting {
+  key         String   @id
+  value       Json
+  description String?
+  updatedBy   String?  @db.Uuid
+  updatedAt   DateTime @updatedAt
+  createdAt   DateTime @default(now())
+}

@@ -1,0 +1,214 @@
+/**
+ * Patient-scoped styles (imported by the (patient) layout only).
+ * Root tokens live in src/app/globals.css — nothing here redefines them.
+ *
+ * This file is its own Tailwind entry point, so it must declare the matching
+ * directive for every `@layer` it uses (otherwise PostCSS throws).
+ */
+@tailwind components;
+
+/* ── Lenis smooth scroll ────────────────────────────────────────────── */
+html.lenis,
+html.lenis body {
+  height: auto;
+}
+
+.lenis.lenis-smooth {
+  scroll-behavior: auto !important;
+}
+
+.lenis.lenis-smooth [data-lenis-prevent] {
+  overscroll-behavior: contain;
+}
+
+.lenis.lenis-stopped {
+  overflow: hidden;
+}
+
+@layer components {
+  /* ── Kinetic slot picker ──────────────────────────────────────────── */
+  .slot {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    border-radius: 0.75rem;
+    border: 1px solid rgb(var(--c-line));
+    background: rgb(var(--c-surface));
+    padding: 0.7rem 0.5rem;
+    font-family: var(--font-mono);
+    font-size: 0.82rem;
+    font-variant-numeric: tabular-nums;
+    color: rgb(var(--c-ink));
+    transition:
+      border-color 180ms ease,
+      background-color 180ms ease,
+      color 180ms ease,
+      box-shadow 180ms ease;
+  }
+
+  .slot:hover:not(:disabled) {
+    border-color: rgb(var(--c-primary) / 0.55);
+    box-shadow: 0 6px 18px -14px rgb(var(--c-primary) / 0.9);
+  }
+
+  .slot[data-selected="true"] {
+    border-color: rgb(var(--c-primary));
+    background: rgb(var(--c-primary));
+    color: #fff;
+    box-shadow: 0 10px 24px -16px rgb(var(--c-primary));
+  }
+
+  .slot:disabled,
+  .slot[aria-disabled="true"] {
+    background: rgb(var(--c-surface-2));
+    color: rgb(var(--c-muted) / 0.55);
+    text-decoration: line-through;
+    cursor: not-allowed;
+  }
+
+  .slot:focus-visible {
+    outline: 2px solid rgb(var(--c-focus));
+    outline-offset: 2px;
+  }
+
+  /* Two rings that expand out of the selected slot (driven by GSAP). */
+  .slot-ring {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    border-radius: inherit;
+    border: 2px solid rgb(var(--c-primary));
+    opacity: 0;
+    will-change: transform, opacity;
+  }
+
+  .slot[data-selected="true"] .slot-ring {
+    border-color: rgb(var(--c-accent));
+  }
+
+  /* ── CTA morph target ─────────────────────────────────────────────── */
+  .cta-morph {
+    display: inline-block;
+    will-change: transform, opacity, filter;
+  }
+
+  /* ── Assistant chat ───────────────────────────────────────────────── */
+  .chat-bubble {
+    border-radius: 1rem;
+    border: 1px solid rgb(var(--c-line));
+    background: rgb(var(--c-surface));
+    padding: 0.75rem 0.9rem;
+    font-size: 0.925rem;
+    line-height: 1.6;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .chat-bubble--mine {
+    border-color: rgb(var(--c-primary) / 0.3);
+    background: rgb(var(--c-primary-soft));
+  }
+
+  /* ── Status-history timeline ──────────────────────────────────────── */
+  .timeline-line {
+    position: absolute;
+    left: 0.44rem;
+    top: 0.5rem;
+    bottom: 0.5rem;
+    width: 2px;
+    transform-origin: top center;
+    background: rgb(var(--c-line));
+  }
+
+  .timeline-node {
+    position: relative;
+    z-index: 1;
+    display: inline-flex;
+    height: 0.95rem;
+    width: 0.95rem;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    border-radius: 999px;
+    border: 2px solid rgb(var(--c-surface));
+    background: rgb(var(--c-line));
+  }
+
+  .timeline-node[data-tone="primary"] {
+    background: rgb(var(--c-primary));
+  }
+  .timeline-node[data-tone="accent"] {
+    background: rgb(var(--c-accent));
+  }
+  .timeline-node[data-tone="marigold"] {
+    background: rgb(var(--c-marigold));
+  }
+
+  /* ── Emergency (112) banner ───────────────────────────────────────── */
+  .emergency-banner {
+    border: 1px solid rgb(var(--c-accent) / 0.45);
+    background: rgb(var(--c-accent-soft));
+    box-shadow: 0 0 0 0 rgb(var(--c-accent) / 0.5);
+    animation: emergency-pulse 2.4s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  }
+}
+
+/* Custom helpers live in the components layer (a second entry point cannot
+   declare @tailwind utilities without duplicating the whole utility set). */
+@layer components {
+  /* Marquee-free, purely decorative rise used by message entrances. */
+  .rise-in {
+    animation: rise-in 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  /* Editorial underline sweep for section headings. */
+  .sweep::after {
+    content: "";
+    display: block;
+    height: 3px;
+    width: 3.5rem;
+    margin-top: 0.65rem;
+    border-radius: 999px;
+    background: rgb(var(--c-accent));
+    transform-origin: left center;
+    animation: draw-line 700ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+}
+
+@keyframes rise-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes emergency-pulse {
+  0% {
+    box-shadow: 0 0 0 0 rgb(var(--c-accent) / 0.45);
+  }
+  70% {
+    box-shadow: 0 0 0 12px rgb(var(--c-accent) / 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgb(var(--c-accent) / 0);
+  }
+}
+
+/* Reduced motion: the global override already collapses durations — these
+   are the patient-scoped extras (no infinite loops, no transforms). */
+@media (prefers-reduced-motion: reduce) {
+  .emergency-banner,
+  .rise-in,
+  .sweep::after {
+    animation: none !important;
+  }
+  .slot {
+    transition: none;
+  }
+}
